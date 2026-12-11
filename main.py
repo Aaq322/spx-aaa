@@ -1,6 +1,21 @@
 import os
 import time
+import threading
 import requests
+from flask import Flask
+
+app = Flask(__name__)
+
+
+@app.route("/")
+def health():
+    return "SPX Trial Bot is running", 200
+
+
+def run_web_server():
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
+
 
 MASSIVE_KEY = os.getenv("MASSIVE_API_KEY")
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -97,7 +112,7 @@ def gems_by_price(price):
         return "💎"
 
 
-def main():
+def bot_loop():
     print("SPX Trial Bot Started - Price >= 2$, Vol >= 500, Every 20s")
     send_tg("✅ بدء تشغيل البوت التجريبي لـ SPXW (السعر ≥ 2$ | الكمية ≥ 500 | كل 20 ثانية)")
 
@@ -156,4 +171,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    threading.Thread(target=run_web_server, daemon=True).start()
+    bot_loop()
