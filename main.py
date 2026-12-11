@@ -31,7 +31,7 @@ def bot_loop():
     while True:
         print("Bot is alive...")
         time.sleep(60)
-
+requests
 threading.Thread(target=bot_loop, daemon=True).start()
 
 port = int(os.environ.get('PORT', 10000))
