@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import os
 import threading
 import time
@@ -10,21 +11,43 @@ MASSIVE_KEY = os.getenv("MASSIVE_API_KEY", "").strip()
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
 
-MIN_PRICE = 1.0
-MIN_VOL = 500
-POLL_SECONDS = 20
-MAX_FAILS = 150
+MIN_PRICE = 2.0
+MIN_QTY = 500
+STRIKE_RANGE = 120
+POLL_SECONDS = 60  # فحص كل دقيقة
+MAX_CALLS = 550  # حد أمان قبل 600 استدعاء
 
 _bot_started = False
 _bot_lock = threading.Lock()
+_calls = 0
+_prev_vol = {}
+_seen = set()
+
+
+def massive_get(url: str):
+  global _calls
+  if not MASSIVE_KEY:
+    print("MASSIVE_API_KEY is missing", flush=True)
+    return None
+  if _calls >= MAX_CALLS:
+    print("وصلنا 550 - نوقف مؤقتاً", flush=True)
+    time.sleep(3600)
+    return None
+  _calls += 1
+  try:
+    r = requests.get(url, timeout=15)
+    if r.status_code != 200:
+      print(f"MASSIVE_HTTP_{r.status_code}: {r.text[:200]}", flush=True)
+      return None
+    return r.json()
+  except Exception as e:
+    print(f"MASSIVE_GET_ERROR: {e}", flush=True)
+    return None
 
 
 def send_tg(msg: str):
   if not BOT_TOKEN or not CHANNEL_ID:
-    print(
-        "TG_CONFIG_MISSING: BOT_TOKEN or CHANNEL_ID is empty",
-        flush=True,
-    )
+    print("TG_CONFIG_MISSING", flush=True)
     return
   url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
   try:
@@ -36,9 +59,140 @@ def send_tg(msg: str):
     print(f"TG_SEND_ERROR: {e}", flush=True)
 
 
+def get_spx_price():
+  today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+  spx = massive_get(
+      f"https://api.massive.com/v2/aggs/ticker/SPX/range/1/minute/{today_str}/{today_str}"
+      f"?adjusted=true&sort=desc&limit=1&apiKey={MASSIVE_KEY}"
+  )
+  if spx and spx.get("results"):
+    candle = spx["results"][0]
+    price = candle.get("c") or candle.get("vw") or candle.get("o")
+    if price:
+      return float(price)
+
+  snap_spx = massive_get(
+      f"https://api.massive.com/v3/snapshot/indices/SPX?apiKey={MASSIVE_KEY}"
+  )
+  if snap_spx and snap_spx.get("results"):
+    res = snap_spx["results"]
+    if isinstance(res, list) and res:
+      val = res[0].get("value") or res[0].get("session", {}).get("price")
+      if val:
+        return float(val)
+    elif isinstance(res, dict):
+      val = res.get("value") or res[0].get("session", {}).get("price")
+      if val:
+        return float(val)
+  return None
+
+
+def calc_stars(distance: float) -> str:
+  if distance <= 10:
+    return "⭐⭐⭐⭐⭐"
+  elif distance <= 25:
+    return "⭐⭐⭐⭐"
+  elif distance <= 50:
+    return "⭐⭐⭐"
+  elif distance <= 85:
+    return "⭐⭐"
+  return "⭐"
+
+
+def calc_gems(price: float) -> str:
+  if price >= 25.0:
+    return "💎💎💎💎💎"
+  elif price >= 15.0:
+    return "💎💎💎💎"
+  elif price >= 8.0:
+    return "💎💎💎"
+  elif price >= 4.0:
+    return "💎💎"
+  return "💎"
+
+
+def scan_whale_flow():
+  spx_price = get_spx_price()
+  if not spx_price:
+    print("No SPX price available right now.", flush=True)
+    return
+
+  low_s = int(spx_price - STRIKE_RANGE)
+  high_s = int(spx_price + STRIKE_RANGE)
+
+  snap = massive_get(
+      f"https://api.massive.com/v3/snapshot/options/SPXW"
+      f"?strike_price.gte={low_s}&strike_price.lte={high_s}"
+      f"&limit=250&apiKey={MASSIVE_KEY}"
+  )
+  if not snap or not snap.get("results"):
+    print(f"No SPXW contracts around SPX={spx_price}", flush=True)
+    return
+
+  print(
+      f"SPX={spx_price} | Contracts={len(snap['results'])} | Calls={_calls}",
+      flush=True,
+  )
+
+  for opt in snap["results"]:
+    details = opt.get("details") or {}
+    day = opt.get("day") or {}
+    last_trade = opt.get("last_trade") or {}
+    greeks = opt.get("greeks") or {}
+
+    symbol = opt.get("ticker") or details.get("ticker")
+    strike = details.get("strike_price")
+    expiry = details.get("expiration_date", "")
+    ctype = (details.get("contract_type") or "").lower()
+
+    if not symbol or strike is None or ctype not in ("call", "put"):
+      continue
+
+    price = float(
+        last_trade.get("price") or day.get("close") or day.get("vwap") or 0
+    )
+    day_vol = int(day.get("volume") or 0)
+    trade_size = int(last_trade.get("size") or 0)
+
+    prev_vol = _prev_vol.get(symbol, day_vol)
+    delta_vol = max(0, day_vol - prev_vol)
+    _prev_vol[symbol] = day_vol
+
+    qty = max(delta_vol, trade_size if delta_vol == 0 else 0)
+
+    if price >= MIN_PRICE and qty >= MIN_QTY:
+      key = f"{symbol}-{qty}-{round(price, 2)}"
+      if key in _seen:
+        continue
+      _seen.add(key)
+
+      side = "CALL" if ctype == "call" else "PUT"
+      distance = abs(float(strike) - float(spx_price))
+      gamma = round(float(greeks.get("gamma") or 0.15), 3)
+
+      stars = calc_stars(distance)
+      gems = calc_gems(price)
+
+      msg = (
+          f"📈 إشارة تنفيذ كميات على عقد {side} 📈\n"
+          f"════════════════════════\n"
+          f"🆔 رمز العقد: {symbol}\n"
+          f"📆 تاريخ الانتهاء: {expiry}\n"
+          f"🎯 السترايك: {strike}\n"
+          f"💹 السعر الحالي: {price:.2f} $\n"
+          f"📦 الكمية المنفذة: {qty}\n"
+          f"قاما: {gamma}\n"
+          f"════════════════════════\n\n"
+          f"{stars}\n"
+          f"{gems}"
+      )
+      send_tg(msg)
+      print(f"Sent: {symbol} | qty={qty} | price={price}", flush=True)
+
+
 @app.route("/")
 def health():
-  return "SPX Flow Bot is running", 200
+  return "SPX Aaa Bot is running", 200
 
 
 @app.route("/test-tg")
@@ -58,22 +212,15 @@ def test_tg():
 
 
 def bot_loop():
-  print("BOT_LOOP_STARTED", flush=True)
-  send_tg("✅ بدء تشغيل خيط البوت على Render.")
+  print("BOT_LOOP_STARTED - SPX Aaa صيد الكميات كل دقيقة", flush=True)
+  send_tg("✅ تم تشغيل خيط البوت على Render.")
 
-  fails = 0
   while True:
     try:
-      # ضع هنا كود جلب بيانات SPX/SPXW من MASSIVE_KEY وفلترة الصفقات وإرسال التنبيهات عبر send_tg(msg)
-      # مثال:
-      # if not MASSIVE_KEY:
-      #     print("MASSIVE_API_KEY is missing", flush=True)
-
-      fails = 0
+      scan_whale_flow()
       time.sleep(POLL_SECONDS)
     except Exception as e:
-      fails += 1
-      print(f"BOT_LOOP_ERROR ({fails}): {e}", flush=True)
+      print(f"BOT_LOOP_ERROR: {e}", flush=True)
       time.sleep(POLL_SECONDS)
 
 
