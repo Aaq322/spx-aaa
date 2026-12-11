@@ -12,11 +12,6 @@ def health():
     return "SPX Trial Bot is running", 200
 
 
-def run_web_server():
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
-
-
 MASSIVE_KEY = os.getenv("MASSIVE_API_KEY")
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID")
@@ -31,6 +26,8 @@ calls_today = 0
 last_spx_price = None
 last_spx_fetch = 0.0
 seen = set()
+_bot_started = False
+_bot_lock = threading.Lock()
 
 
 def api_get(url):
@@ -54,7 +51,8 @@ def send_tg(text):
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     try:
-        requests.post(url, json={"chat_id": CHANNEL_ID, "text": text}, timeout=10)
+        resp = requests.post(url, json={"chat_id": CHANNEL_ID, "text": text}, timeout=10)
+        print("TG status:", resp.status_code, resp.text)
     except Exception as e:
         print("TG error:", e)
 
@@ -170,6 +168,16 @@ def bot_loop():
         time.sleep(POLL_SECONDS)
 
 
+def start_bot_once():
+    global _bot_started
+    with _bot_lock:
+        if not _bot_started:
+            _bot_started = True
+            threading.Thread(target=bot_loop, daemon=True).start()
+
+
+start_bot_once()
+
 if __name__ == "__main__":
-    threading.Thread(target=run_web_server, daemon=True).start()
-    bot_loop()
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
