@@ -1,4 +1,4 @@
-from collections import deque
+from collections import deque, defaultdict
 from datetime import datetime
 import os
 import threading
@@ -13,31 +13,33 @@ MASSIVE_KEY = os.getenv("MASSIVE_API_KEY", "").strip()
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
 
-SNAP_UNDERLYING = "SPXW"  # غيّرها إلى "SPX" إذا احتجت حسب بياناتك
-MIN_PRICE = 2.0  # أقل سعر للصفقة الواحدة
-MIN_QTY = 500  # أقل كمية في صفقة واحدة
+# ===== الإعدادات =====
+SNAP_UNDERLYING = "SPXW"   # لو ما رجّع عقود جرّب "SPX"
+MIN_PRICE = 2.0            # أقل سعر للصفقة الواحدة
+MIN_QTY = 500              # صفقة واحدة 500+ = إشارة دخول
+WATCH_QTY = 300            # صفقة 300-499 = داعم (لا ترسل)
+WATCH_WINDOW = 600         # الداعمون صالحون 10 دقايق
 STRIKE_RANGE = 120
-POLL_SECONDS = 90  # مسح كل 90 ثانية = حوالي 260 استدعاء باليوم
-DAILY_BUDGET = 450  # هامش أمان تحت الـ 600
-MAX_PER_MIN = 6  # سقف الاستدعاءات بالدقيقة
+POLL_SECONDS = 90          # مسح كل 90 ثانية
+DAILY_BUDGET = 450         # هامش أمان تحت الـ 600
+MAX_PER_MIN = 6            # سقف الاستدعاءات بالدقيقة
 MAX_TRADE_CALLS_PER_SCAN = 4
-BLOCK_SECONDS = 1800  # عند 429 نوقف 30 دقيقة
+BLOCK_SECONDS = 1800       # عند 429 نوقف 30 دقيقة
 ONLY_MARKET_HOURS = True
 ONLY_0DTE = True
+
 NY = ZoneInfo("America/New_York")
+RIYADH = ZoneInfo("Asia/Riyadh")
+UTC = ZoneInfo("UTC")
 
 _bot_started = False
 _bot_lock = threading.Lock()
 _call_times = deque()
 _prev_vol = {}
 _seen = set()
-_state = {
-    "day": None,
-    "last_ns": None,
-    "calls": 0,
-    "spx": None,
-    "blocked_until": 0,
-}
+_watch = defaultdict(deque)   # (strike, نوع) -> [(وقت الصفقة, كمية)]
+_state = {"day": None, "last_ns": None, "calls": 0, "spx": None,
+          "blocked_until": 0}
 
 
 def is_us_market_open() -> bool:
@@ -118,7 +120,7 @@ def send_tg(msg: str):
 
 
 def get_spx_price_call():
-  # استدعاء واحد، يُستخدم فقط لو ما عندنا سعر محفوظ
+  # يُستخدم فقط لو ما عندنا سعر محفوظ (أول مسح في اليوم)
   today_str = datetime.now(NY).strftime("%Y-%m-%d")
   spx = massive_get(
       f"https://api.massive.com/v2/aggs/ticker/I:SPX/range/1/minute/"
@@ -130,6 +132,18 @@ def get_spx_price_call():
     price = c.get("c") or c.get("vw") or c.get("o")
     if price:
       return float(price)
+
+  snap = massive_get(
+      f"https://api.massive.com/v3/snapshot/indices?ticker=I:SPX"
+      f"&apiKey={MASSIVE_KEY}"
+  )
+  if snap and snap.get("results"):
+    res = snap["results"]
+    item = res[0] if isinstance(res, list) and res else res
+    if isinstance(item, dict):
+      val = item.get("value") or (item.get("session") or {}).get("close")
+      if val:
+        return float(val)
   return None
 
 
@@ -169,16 +183,55 @@ def guess_side(price, quote):
   return "وسط السعر ⚪"
 
 
+def rate_signal(side_txt, distance, premium, supporters, ny_hour):
+  score = 0
+  # الاتجاه (حتى 3)
+  if "شراء" in side_txt:
+    score += 3
+  elif "وسط" in side_txt:
+    score += 1
+  # القرب من السعر (حتى 2)
+  if distance <= 10:
+    score += 2
+  elif distance <= 25:
+    score += 1
+  # الدعم (حتى 2)
+  if supporters >= 3:
+    score += 2
+  elif supporters >= 1:
+    score += 1
+  # قيمة الصفقة بالدولار (حتى 2)
+  if premium >= 500_000:
+    score += 2
+  elif premium >= 250_000:
+    score += 1
+  # التوقيت: قبل 2 ظهراً نيويورك (1)
+  if ny_hour < 14:
+    score += 1
+
+  if "بيع" in side_txt:
+    return score, "⚠️ ضعيفة (بيع على الـ Bid)"
+  if score >= 8:
+    return score, "🔥 ممتازة"
+  if score >= 6:
+    return score, "✅ جيدة جداً"
+  if score >= 4:
+    return score, "🟡 جيدة"
+  return score, "⚪ ضعيفة"
+
+
 def new_day_reset():
   today = datetime.now(NY).strftime("%Y-%m-%d")
   if _state["day"] != today:
     _state.update(day=today, last_ns=None, calls=0, spx=None)
     _prev_vol.clear()
     _seen.clear()
+    _watch.clear()
     print(f"NEW_DAY_RESET {today}", flush=True)
 
 
 def fetch_big_trades(symbol: str, since_ns: int):
+  # يرجّع الصفقات الفردية 300+ (داعمة 300-499، إشارة 500+)
   url = (
       f"https://api.massive.com/v3/trades/{symbol}"
       f"?timestamp.gte={since_ns}&order=asc&limit=5000"
@@ -191,7 +244,7 @@ def fetch_big_trades(symbol: str, since_ns: int):
   for t in data["results"]:
     size = int(t.get("size") or 0)
     price = float(t.get("price") or 0)
-    if size >= MIN_QTY and price >= MIN_PRICE:
+    if size >= WATCH_QTY and price >= MIN_PRICE:
       out.append(t)
   return out
 
@@ -250,6 +303,7 @@ def scan_whale_flow():
       else _state["last_ns"] - 10 * 10**9
   )
 
+  # الترشيح: العقد اللي قفز حجمه 500+ بين مسحين
   candidates = []
   for opt in snap["results"]:
     details = opt.get("details") or {}
@@ -268,7 +322,6 @@ def scan_whale_flow():
 
   candidates.sort(key=lambda x: x[0], reverse=True)
 
-  # كم استدعاء صفقات نسمح فيه الآن
   allowed = max(0, min(MAX_TRADE_CALLS_PER_SCAN, spare_budget()))
   to_check = candidates[:allowed]
 
@@ -300,19 +353,59 @@ def scan_whale_flow():
       qty = int(t.get("size"))
       price = float(t.get("price"))
       ts_ns = int(t.get("sip_timestamp") or 0)
-      t_str = (
-          datetime.fromtimestamp(ts_ns / 1e9, NY).strftime("%H:%M:%S")
-          if ts_ns
-          else "-"
-      )
+
+      # نعتمد وقت الصفقة الفعلي لنافذة الداعمين
+      hk = (strike, ctype)
+      now_t = (ts_ns / 1e9) if ts_ns else time.time()
+      q = _watch[hk]
+      while q and now_t - q[0][0] > WATCH_WINDOW:
+        q.popleft()
+
+      # صفقة 300-499: داعم فقط، لا ترسل
+      if qty < MIN_QTY:
+        q.append((now_t, qty))
+        print(f"WATCH: {symbol} qty={qty}", flush=True)
+        continue
+
+      # صفقة 500+: نعد الداعمين قبلها
+      supporters = len(q)
+      support_qty = sum(x[1] for x in q)
+      q.append((now_t, qty))
+
+      if ts_ns:
+        dt = datetime.fromtimestamp(ts_ns / 1e9, tz=UTC)
+        ny_hour = dt.astimezone(NY).hour
+        t_str = (
+            f"{dt.astimezone(RIYADH).strftime('%I:%M:%S %p')} (الرياض) | "
+            f"{dt.astimezone(NY).strftime('%H:%M:%S')} (نيويورك)"
+        )
+      else:
+        ny_hour = datetime.now(NY).hour
+        t_str = "-"
+
       side = "CALL" if ctype == "call" else "PUT"
       distance = abs(float(strike) - spx_price)
       gamma = greeks.get("gamma")
       gamma_txt = f"{gamma:.3f}" if gamma is not None else "غير متاح"
       premium = qty * price * 100
+      side_txt = guess_side(price, quote)
+
+      score, label = rate_signal(
+          side_txt, distance, premium, supporters, ny_hour
+      )
+
+      if supporters == 0:
+        support_txt = "منفردة (بدون داعمين)"
+      else:
+        support_txt = (
+            f"{supporters} حيتان 300+ دخلوا قبلها "
+            f"(مجموع {support_qty} عقد)"
+        )
 
       msg = (
           f"🐋 صفقة حوت واحدة على عقد {side} 🐋\n"
+          f"════════════════════════\n"
+          f"⭐ تقييم الصفقة: {label} ({score}/10)\n"
           f"════════════════════════\n"
           f"🆔 العقد: {symbol}\n"
           f"📆 الانتهاء: {expiry}\n"
@@ -320,15 +413,19 @@ def scan_whale_flow():
           f"💹 سعر الصفقة: {price:.2f} $\n"
           f"📦 الكمية (صفقة واحدة): {qty}\n"
           f"💰 القيمة: {premium:,.0f} $\n"
-          f"🧭 الاتجاه (تقديري): {guess_side(price, quote)}\n"
-          f"🕒 وقت التنفيذ (نيويورك): {t_str}\n"
+          f"🧭 الاتجاه (تقديري): {side_txt}\n"
+          f"🐋 الدعم: {support_txt}\n"
+          f"🕒 وقت التنفيذ: {t_str}\n"
           f"γ قاما: {gamma_txt}\n"
           f"════════════════════════\n\n"
           f"{calc_stars(distance)}\n"
           f"{calc_gems(price)}"
       )
       send_tg(msg)
-      print(f"Sent: {symbol} | qty={qty} | price={price}", flush=True)
+      print(
+          f"Sent: {symbol} | qty={qty} | price={price} | score={score}",
+          flush=True,
+      )
 
   _state["last_ns"] = scan_start_ns
 
