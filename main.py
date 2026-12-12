@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import os
 import threading
 import time
+from zoneinfo import ZoneInfo
 from flask import Flask
 import requests
 
@@ -16,6 +17,7 @@ MIN_QTY = 500
 STRIKE_RANGE = 120
 POLL_SECONDS = 60  # فحص كل دقيقة
 MAX_CALLS = 550  # حد أمان قبل 600 استدعاء
+ONLY_MARKET_HOURS = True  # يعمل فقط وقت السوق الرسمي الأمريكي
 
 _bot_started = False
 _bot_lock = threading.Lock()
@@ -24,13 +26,26 @@ _prev_vol = {}
 _seen = set()
 
 
+def is_us_market_open() -> bool:
+  if not ONLY_MARKET_HOURS:
+    return True
+  now_ny = datetime.now(ZoneInfo("America/New_York"))
+  # الاثنين (0) إلى الجمعة (4)
+  if now_ny.weekday() > 4:
+    return False
+  current_mins = now_ny.hour * 60 + now_ny.minute
+  market_open_mins = 9 * 60 + 30  # 09:30 AM نيويورك
+  market_close_mins = 16 * 60  # 04:00 PM نيويورك
+  return market_open_mins <= current_mins <= market_close_mins
+
+
 def massive_get(url: str):
   global _calls
   if not MASSIVE_KEY:
     print("MASSIVE_API_KEY is missing", flush=True)
     return None
   if _calls >= MAX_CALLS:
-    print("وصلنا 550 - نوقف مؤقتاً", flush=True)
+    print("وصلنا 550 - نوقف مؤقتاً لتجنب الحظر", flush=True)
     time.sleep(3600)
     return None
   _calls += 1
@@ -81,7 +96,7 @@ def get_spx_price():
       if val:
         return float(val)
     elif isinstance(res, dict):
-      val = res.get("value") or res[0].get("session", {}).get("price")
+      val = res.get("value") or res.get("session", {}).get("price")
       if val:
         return float(val)
   return None
@@ -112,6 +127,10 @@ def calc_gems(price: float) -> str:
 
 
 def scan_whale_flow():
+  if not is_us_market_open():
+    print("Market closed - waiting for official US market hours.", flush=True)
+    return
+
   spx_price = get_spx_price()
   if not spx_price:
     print("No SPX price available right now.", flush=True)
